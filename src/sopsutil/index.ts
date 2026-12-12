@@ -15,6 +15,13 @@ const LEGACY_ORIGIN='https://sopsutil-openclaw-dev.twe-technology-solutions.work
 const CHECKPOINT_CREATE_TIMEOUT_MS=900000;
 // Real full-state archives are hundreds of MB; never publish a near-empty one.
 const MIN_CHECKPOINT_BYTES=1024*1024;
+// Failed routine checkpoints leave full archives behind (2026-12-10..12: ten
+// ~650 MB files on a 12 GB disk). Archives older than this cannot belong to an
+// in-flight checkpoint (create <= 15 min plus upload), so they are safe to prune.
+const STALE_CHECKPOINT_MS=30*60*1000;
+// Native: list /home/node/checkpoints/full-*.tar.gz newest first, delete all but the
+// newest `keep` that are older than minAgeMs (only when apply), report disk space.
+const CHECKPOINT_PRUNE_SCRIPT=`import{readdir,stat,unlink,statfs}from'node:fs/promises';const [keep,minAge,apply]=[Number(process.argv[1]),Number(process.argv[2]),process.argv[3]==='apply'];const dir='/home/node/checkpoints';const files=[];for(const name of await readdir(dir).catch(()=>[])){if(!/^full-[0-9a-f-]+\\.tar\\.gz$/.test(name))continue;const s=await stat(dir+'/'+name).catch(()=>null);if(s?.isFile())files.push({name,size:s.size,mtime:s.mtime.toISOString(),age:Date.now()-s.mtimeMs});}files.sort((a,b)=>b.mtime.localeCompare(a.mtime));const deleted=[],kept=[];for(const [i,f]of files.entries()){if(apply&&i>=keep&&f.age>=minAge){await unlink(dir+'/'+f.name);deleted.push({name:f.name,size:f.size,mtime:f.mtime});}else kept.push({name:f.name,size:f.size,mtime:f.mtime});}const d=await statfs('/home/node');console.log(JSON.stringify({deleted,kept,disk:{totalBytes:d.blocks*d.bsize,freeBytes:d.bavail*d.bsize}}));`;
 const redact=(text:string,secret?:string)=>(secret?text.split(secret).join('[redacted]'):text).slice(0,1000);
 export class SopsutilContainer extends Container<Env>{
  defaultPort=18789;
@@ -88,6 +95,18 @@ export class SopsutilContainer extends Container<Env>{
   const process=await this.#nativeExec(['node','--input-type=module','-e',`import{readFile,readdir,stat}from'node:fs/promises';import{spawnSync}from'node:child_process';const root='/home/node/.openclaw';const c=JSON.parse(await readFile(root+'/openclaw.json','utf8'));const backups=[];for(const name of await readdir('/home/node/checkpoints').catch(()=>[])){const s=await stat('/home/node/checkpoints/'+name);if(s.isFile())backups.push({name,size:s.size});}console.log(JSON.stringify({version:spawnSync('node',['/app/openclaw.mjs','--version'],{encoding:'utf8'}).stdout.trim(),node:process.version,primary:c.agents?.defaults?.model,reloadMode:c.gateway?.reload?.mode??'hybrid',backups}));`],60000);
   const out=await process.output();if(out.exitCode!==0)throw new Error('maintenance_inspect_failed');return JSON.parse(new TextDecoder().decode(out.stdout));
  }
+ async #checkpointPrune(keep:number,minAgeMS:number,apply:boolean):Promise<{deleted:{name:string;size:number;mtime:string}[];kept:{name:string;size:number;mtime:string}[];disk:{totalBytes:number;freeBytes:number}}>{
+  const process=await this.#nativeExec(['node','--input-type=module','-e',CHECKPOINT_PRUNE_SCRIPT,String(keep),String(minAgeMS),apply?'apply':'plan'],120000);
+  const out=await process.output();if(out.exitCode!==0)throw new Error('checkpoint_prune_failed');return JSON.parse(new TextDecoder().decode(out.stdout));
+ }
+ // Account-only: list leftover local checkpoint archives and disk space (read-only).
+ async checkpointFiles(){return this.#checkpointPrune(0,STALE_CHECKPOINT_MS,false);}
+ // Account-only: delete leftover local archives except the newest `keep`; never touches
+ // archives younger than STALE_CHECKPOINT_MS (an in-flight checkpoint may own them).
+ async pruneCheckpoints(keep:number){
+  if(!Number.isInteger(keep)||keep<0||keep>10)throw new Error('keep_must_be_0_to_10');
+  return this.#checkpointPrune(keep,STALE_CHECKPOINT_MS,true);
+ }
  async configurePostpaidNeurons(apply=false):Promise<unknown>{
   if(typeof apply!=='boolean')throw new Error('boolean_required');
   const process=await this.#nativeExec(['node','--input-type=module','-e',neuronCutover,apply?'apply':'plan'],240000);
@@ -120,6 +139,8 @@ export class SopsutilContainer extends Container<Env>{
   const ready=await this.ctx.container.getTcpPort(18790).fetch('http://localhost/status').catch(()=>null);
   if(!ready?.ok)throw new Error('checkpoint_requires_ready_runtime');
   await ready.body?.cancel();
+  // Reclaim space from earlier failed checkpoints first; never block a checkpoint on it.
+  await this.#checkpointPrune(0,STALE_CHECKPOINT_MS,true).catch(()=>null);
   const process=await this.#nativeExec(['node','--input-type=module','-e',`import{spawn}from'node:child_process';import{stat,mkdir,rename}from'node:fs/promises';import{createReadStream}from'node:fs';import{createHash,randomUUID}from'node:crypto';const directory='/home/node/checkpoints';const existing=await stat(directory).catch(e=>{if(e.code!=='ENOENT')throw e;return null;});if(existing&&!existing.isDirectory()){if(!existing.isFile())throw Error('checkpoint_path_not_regular');await rename(directory,'/home/node/checkpoints-preserved-'+randomUUID()+'.tar.gz');}await mkdir(directory,{recursive:true,mode:0o700});const archive=directory+'/full-'+randomUUID()+'.tar.gz';const child=spawn('node',['/app/openclaw.mjs','backup','create','--output',archive,'--verify','--json'],{stdio:['ignore','pipe','pipe']});let errors='';child.stderr.on('data',b=>errors=(errors+b).slice(-2000));const closed=new Promise(r=>child.on('close',r));let data='';for await(const b of child.stdout)data+=b;const code=await closed;if(code!==0){for(const [key,secret]of Object.entries(process.env))if(secret&&/PASSWORD|TOKEN|SECRET|API_KEY|PRIVATE_KEY|CERTIFICATE|CREDENTIAL/i.test(key))errors=errors.split(secret).join('[redacted]');errors=errors.replace(/https?:[^ ]+/g,'[url]').replace(/[A-Za-z0-9_+=/-]{30,}/g,'[opaque]');console.log(JSON.stringify({error:'native_backup_cli_failed',code,stderr:errors}));process.exit(0);}const b=JSON.parse(data);if(!b.verified||b.dryRun||b.onlyConfig||b.includeWorkspace!==true||!b.assets?.some(a=>a.kind==='state'&&a.sourcePath==='/home/node/.openclaw')||!b.archivePath?.startsWith('/home/node/checkpoints/'))throw Error('full_verified_backup_required');const size=(await stat(b.archivePath)).size;const h=createHash('sha256');for await(const data of createReadStream(b.archivePath))h.update(data);console.log(JSON.stringify({archivePath:b.archivePath,size,sha256:h.digest('hex'),createdAt:b.createdAt,verified:true}));`],CHECKPOINT_CREATE_TIMEOUT_MS);
   const out=await process.output();if(out.exitCode!==0)throw new Error('native_checkpoint_failed');
   const report=JSON.parse(new TextDecoder().decode(out.stdout));if(report.error)throw new Error(JSON.stringify(report));if(!report.size||report.size<MIN_CHECKPOINT_BYTES||report.size>2*1024*1024*1024)throw new Error('checkpoint_size_invalid');
