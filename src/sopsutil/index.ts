@@ -3,11 +3,52 @@ import runtime from './runtime.mjs';
 import neuronCutover from './neuron-cutover.mjs';
 import nativePicker from './native-picker.mjs';
 import modelConfig from '../../deploy/sopsutil/models.json';
+import {buildSopsutilModels,fetchCatalogRows,PRIMARY,type ModelConfig} from './model-catalog.mjs';
 import {hasApplicationAccess} from './access';
 import {isBusinessHours} from './business-hours';
 import {isBrowserNavigation,startingPage} from './starting-page';
 export {ContainerProxy};
 interface Env {SOPSUTIL_CONTAINER:DurableObjectNamespace<SopsutilContainer>;SOPSUTIL_DATA:R2Bucket;PUBLIC_ORIGIN:string;SOPSUTIL_ACCESS_AUD?:string;SOPSUTIL_CF_GATEWAY_PASSWORD?:string;SOPSUTIL_CF_AI_TOKEN?:string;SOPSUTIL_TEAMS_CERTIFICATE_B64?:string;}
+// Live Cloudflare model catalog for the picker (2026-12-12). The static snapshot
+// went stale (models retired, new ones missing). The container asks for /models at
+// boot and hourly; the Worker rebuilds from Cloudflare's catalogs at most hourly,
+// caches the last good build in R2, and never returns an empty or invalid list.
+const MODEL_CACHE_KEY='config/model-catalog.json';
+const MODEL_CACHE_TTL_MS=60*60*1000;
+const MANAGED_PROVIDERS=['cloudflare','cloudflare-messages','cloudflare-workers'];
+const staticModels=modelConfig as unknown as ModelConfig;
+export function validModelConfig(config:unknown):config is ModelConfig{
+ const c=config as ModelConfig|undefined;const providers=c?.models?.providers;
+ if(!providers||Object.keys(providers).sort().join()!==MANAGED_PROVIDERS.join())return false;
+ if(MANAGED_PROVIDERS.some(id=>!Array.isArray(providers[id]?.models)||!providers[id].models.length))return false;
+ const total=MANAGED_PROVIDERS.reduce((n,id)=>n+providers[id].models.length,0);
+ return total>=20&&typeof c?.agents?.defaults?.model?.primary==='string'&&!!c.agents.defaults.models;
+}
+// The default model stays selectable even if Cloudflare's catalog briefly omits it.
+export function keepDefaultModel(config:ModelConfig):ModelConfig{
+ const id=PRIMARY.slice('cloudflare-workers/'.length);const hosted=config.models.providers['cloudflare-workers'];
+ if(hosted&&!hosted.models.some(m=>m.id===id)){
+  const known=staticModels.models.providers['cloudflare-workers'].models.find(m=>m.id===id);
+  if(known){hosted.models=[...hosted.models,known].sort((a,b)=>a.id<b.id?-1:a.id>b.id?1:0);config.agents.defaults.models[PRIMARY]??=staticModels.agents.defaults.models[PRIMARY];}
+ }
+ return config;
+}
+export async function liveModelConfig(env:Env,now=Date.now(),fetchImpl:typeof fetch=fetch):Promise<ModelConfig>{
+ let cached:{fetchedAt?:string;config?:unknown}|null=null;
+ try{const o=await env.SOPSUTIL_DATA.get(MODEL_CACHE_KEY);if(o)cached=await o.json();}catch{cached=null;}
+ const age=now-Date.parse(cached?.fetchedAt??'');
+ if(cached&&validModelConfig(cached.config)&&age>=0&&age<MODEL_CACHE_TTL_MS)return cached.config;
+ try{
+  const rows=await fetchCatalogRows(env.SOPSUTIL_CF_AI_TOKEN,fetchImpl);
+  const config=keepDefaultModel(buildSopsutilModels(rows.external,rows.workers,{asOf:new Date(now).toISOString(),requireDefaults:false}));
+  if(!validModelConfig(config))throw new Error('catalog_build_invalid');
+  await env.SOPSUTIL_DATA.put(MODEL_CACHE_KEY,JSON.stringify({fetchedAt:new Date(now).toISOString(),config}),{httpMetadata:{contentType:'application/json'}});
+  return config;
+ }catch(e){
+  console.error('model_catalog_refresh_failed',String((e as Error)?.message??e).slice(0,200));
+  return cached&&validModelConfig(cached.config)?cached.config:staticModels;
+ }
+}
 const LEGACY_ORIGIN='https://sopsutil-openclaw-dev.twe-technology-solutions.workers.dev';
 // Native full backup create+verify+digest grows with retained state (493MB by
 // 2026-11-18, ~3 minutes end to end). Keep a generous bound so routine and
@@ -165,7 +206,7 @@ export class SopsutilContainer extends Container<Env>{
 SopsutilContainer.outboundByHost={
  'sopsutil-storage.internal':async(request,env:Env)=>{
   const path=new URL(request.url).pathname;
-  if(path==='/models'&&request.method==='GET')return Response.json(modelConfig,{headers:{'Cache-Control':'no-store'}});
+  if(path==='/models'&&request.method==='GET')return Response.json(await liveModelConfig(env),{headers:{'Cache-Control':'no-store'}});
   if(path==='/checkpoint-native'&&request.method==='POST'){
    const container=getContainer(env.SOPSUTIL_CONTAINER,'sopsutil-development');
    return Response.json(await container.checkpointArchive(false));

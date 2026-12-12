@@ -48,6 +48,7 @@ async function configureModels(config){
  if(!providers.cloudflare||!providers['cloudflare-workers']||Object.entries(providers).some(([id,p])=>!Object.hasOwn(bases,id)||p.baseUrl!==bases[id]||!p.models?.length||p.apiKey?.source!=='env'||p.apiKey?.id!=='CLOUDFLARE_AI_API_TOKEN'||(id==='cloudflare-messages'&&p.authHeader!==true)))throw new Error('cloudflare_model_catalog_invalid');
  // Cloudflare owns only its managed routes. Native provider enrollment and
  // model preferences belong to the user and must survive every cold start.
+ const previous=config.models?.providers??{};
  config.models={...config.models,mode:'merge',providers:{...config.models?.providers,...providers}};
  config.agents??={};config.agents.defaults??={};
  const defaults=config.agents.defaults;
@@ -65,6 +66,26 @@ async function configureModels(config){
  };
  defaults.model=migrate(defaults.model);
  for(const agent of Object.values(config.agents.entries??{}))if(agent.model)agent.model=migrate(agent.model);
+ // The managed list follows Cloudflare's live catalog (2026-12-12): models in use
+ // are never dropped, and only this runtime's own stale alias entries are pruned.
+ const refs=new Set();const collect=model=>{if(typeof model==='string')refs.add(model);else if(model){if(typeof model.primary==='string')refs.add(model.primary);for(const f of model.fallbacks??[])if(typeof f==='string')refs.add(f);}};
+ collect(defaults.model);for(const agent of Object.values(config.agents.entries??{}))collect(agent.model);
+ for(const ref of refs){const slash=ref.indexOf('/');const pid=ref.slice(0,slash),mid=ref.slice(slash+1);
+  const target=config.models.providers[pid];if(slash<1||!Object.hasOwn(providers,pid)||!target||target.models.some(m=>m.id===mid))continue;
+  const prior=previous[pid]?.models?.find(m=>m.id===mid);if(prior)target.models=[...target.models,prior];}
+ const managedAlias=/ \((?:Cloudflare Neurons · postpaid|Cloudflare Unified Billing · prepaid)\)$/;
+ for(const [key,value] of Object.entries(defaults.models)){const pid=key.slice(0,key.indexOf('/'));
+  if(Object.hasOwn(providers,pid)&&managedAlias.test(value?.alias??'')&&!Object.hasOwn(fragment.agents.defaults.models,key)&&!refs.has(key))delete defaults.models[key];}
+}
+// Hourly picker refresh: rewrite openclaw.json only when the managed model list changed
+// and the Gateway did not edit the file meanwhile. Model/provider edits hot-apply.
+async function refreshModels(){
+ const configPath=join(root,'openclaw.json');const before=await stat(configPath);const text=await readFile(configPath,'utf8');
+ const config=JSON.parse(text);await configureModels(config);
+ if(JSON.stringify(JSON.parse(text))===JSON.stringify(config))return false;
+ const after=await stat(configPath);if(after.mtimeMs!==before.mtimeMs||after.size!==before.size)return false;
+ const tmp=configPath+'.models-refresh.tmp';await writeFile(tmp,JSON.stringify(config,null,2),{mode:0o600});await rename(tmp,configPath);
+ console.log('models_refreshed');return true;
 }
 function redactDiagnostic(value){
  let text=String(value).replace(/\x1b\[[0-?]*[ -/]*[@-~]/g,'');
@@ -255,7 +276,9 @@ async function main(){
  });server.listen(18790,'0.0.0.0');
  gateway=spawn('node',[cli,'gateway','--bind','lan','--port','18789'],{stdio:['ignore','pipe','pipe']});
  const started=diagnostic('gateway_spawned',{pid:gateway.pid??null});watchGateway(gateway,started);await started;
- const timer=setInterval(()=>checkpoint().catch(()=>console.error('checkpoint_failed')),300000);timer.unref();
- for(const signal of ['SIGTERM','SIGINT'])process.on(signal,async()=>{if(shuttingDown)return;shuttingDown=true;clearInterval(timer);gateway.kill('SIGTERM');await new Promise(r=>gateway.once('exit',r));try{await checkpoint();}catch{console.error('final_checkpoint_failed');process.exit(1);}server.close();process.exit(0);});
+ // Each ~700 MB checkpoint takes ~5 min; every 30 min keeps the Gateway responsive (was 5 min, back-to-back).
+ const timer=setInterval(()=>checkpoint().catch(()=>console.error('checkpoint_failed')),1800000);timer.unref();
+ const modelTimer=setInterval(()=>refreshModels().catch(()=>console.error('models_refresh_failed')),3600000);modelTimer.unref();
+ for(const signal of ['SIGTERM','SIGINT'])process.on(signal,async()=>{if(shuttingDown)return;shuttingDown=true;clearInterval(timer);clearInterval(modelTimer);gateway.kill('SIGTERM');await new Promise(r=>gateway.once('exit',r));try{await checkpoint();}catch{console.error('final_checkpoint_failed');process.exit(1);}server.close();process.exit(0);});
 }
 main().catch(async e=>{console.error('bootstrap_failed');await diagnostic('bootstrap_failed',{...lastCli,message:String(e?.message??e)});process.exit(1);});
