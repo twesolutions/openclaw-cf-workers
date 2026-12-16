@@ -1,4 +1,5 @@
 import {Container,getContainer,ContainerProxy,switchPort} from '@cloudflare/containers';
+import codexClient from './codex-client.mjs';
 import runtime from './runtime.mjs';
 import neuronCutover from './neuron-cutover.mjs';
 import nativePicker from './native-picker.mjs';
@@ -69,7 +70,7 @@ export class SopsutilContainer extends Container<Env>{
  requiredPorts=[18789,18790,3978];
  pingEndpoint='localhost/healthz';
  sleepAfter='15m';
- entrypoint=['node','--input-type=module','-e',runtime];
+ entrypoint=['node','--input-type=module','-e',codexClient+runtime];
  envVars={PUBLIC_ORIGIN:this.env.PUBLIC_ORIGIN,OPENCLAW_GATEWAY_PASSWORD:this.env.SOPSUTIL_CF_GATEWAY_PASSWORD??'',CLOUDFLARE_AI_API_TOKEN:this.env.SOPSUTIL_CF_AI_TOKEN??'',SOPSUTIL_TEAMS_CERTIFICATE_B64:this.env.SOPSUTIL_TEAMS_CERTIFICATE_B64??''};
  async onActivityExpired(){
   // Keep running if the checkpoint is unavailable; never deliberately sleep
@@ -159,6 +160,32 @@ export class SopsutilContainer extends Container<Env>{
   const process=await this.#nativeExec(['node','--input-type=module','-e',nativePicker,apply?'apply':'plan'],240000);
   const out=await process.output();let result;try{result=JSON.parse(new TextDecoder().decode(out.stdout));}catch{}
   if(out.exitCode!==0||!result)throw new Error(result?.error??'native_picker_failed');return result;
+ }
+ // Private RPC only. Never accept a command, URL, model, or account from the caller.
+ async codexCatalog(install=false){
+  const script=codexClient+`
+   const {readFile}=await import('node:fs/promises');
+   const config=JSON.parse(await readFile('/home/node/.openclaw/openclaw.json','utf8'));
+   const explicit=!!config.plugins?.entries?.codex?.config?.appServer?.command;
+   process.env.PATH='/home/node/.local/bin:'+process.env.PATH;
+   const {resolveCodexClientVersion}=await import('/app/dist/plugin-sdk/codex-client-version-runtime.js');
+   let installed=null;
+   if(process.argv[1]==='install'&&!explicit)installed=await installCodex();
+   const selected=await resolveCodexClientVersion({config,env:process.env,agentDir:'/home/node/.openclaw/agents/sopsutil/agent'});
+   const {execFile}=await import('node:child_process');
+   const run=(await import('node:util')).promisify(execFile);
+   let models=null;
+   try{
+    const params=JSON.stringify({agentId:'sopsutil',view:'all',refresh:true});
+    const result=await run('node',['/app/openclaw.mjs','gateway','call','models.list','--params',params,'--timeout','60000','--json'],{timeout:90000,maxBuffer:8e6});
+    const rows=JSON.parse(result.stdout).models;
+    models=rows.filter(m=>m.provider==='openai'&&m.id.startsWith('gpt-6')).map(m=>m.id);
+   }catch{}
+   console.log(JSON.stringify({explicit,installed,selected:selected??null,models}));
+  `;
+  const p=await this.#nativeExec(['node','--input-type=module','-e',script,install?'install':'inspect'],240000);
+  const out=await p.output();if(out.exitCode!==0)throw Error('codex_catalog_check_failed');
+  return JSON.parse(new TextDecoder().decode(out.stdout).trim().split('\n').pop()!);
  }
  async inspectNativeModels():Promise<unknown>{
   const process=await this.#nativeExec(['node','--input-type=module','-e',`import{readFile}from'node:fs/promises';import{spawn}from'node:child_process';const c=JSON.parse(await readFile('/home/node/.openclaw/openclaw.json','utf8'));async function cli(args){const p=spawn('node',['/app/openclaw.mjs',...args],{stdio:['ignore','pipe','ignore']});let s='';const closed=new Promise(r=>p.on('close',r));for await(const b of p.stdout){s+=b;if(s.length>4e6)p.kill();}const code=await closed;if(code!==0)return {cliError:true,code};try{return JSON.parse(s);}catch{return {jsonError:true};}}const status=await cli(['models','status','--agent','sopsutil','--json']);const listed=await cli(['models','list','--all','--json']);const native=(listed.models??[]).filter(m=>String(m.key??m.id??'').startsWith('anthropic/')||(String(m.key??m.id??'').startsWith('openai/')||String(m.key??m.id??'').startsWith('openai-codex/')));console.log(JSON.stringify({config:{mode:c.models?.mode,defaultModel:c.agents?.defaults?.model,policy:c.agents?.defaults?.modelPolicy,rootPolicy:c.modelPolicy,aliases:Object.keys(c.agents?.defaults?.models??{}),agents:Object.fromEntries(Object.entries(c.agents?.entries??{}).map(([id,a])=>[id,{model:a.model,modelPolicy:a.modelPolicy}])),providers:Object.keys(c.models?.providers??{}),authProfiles:Object.entries(c.auth?.profiles??{}).map(([id,p])=>({id,provider:p.provider,mode:p.mode}))},status:{keys:Object.keys(status),defaultModel:status.defaultModel,resolvedDefault:status.resolvedDefault,authKeys:Object.keys(status.auth??{}),providers:status.auth?.providers?.map(p=>({provider:p.provider,effectiveKind:p.effective?.kind,profileCounts:p.profiles&&{count:p.profiles.count,oauth:p.profiles.oauth,token:p.profiles.token,apiKey:p.profiles.apiKey}})),oauthProfiles:status.auth?.oauth?.profiles?.map(p=>({provider:p.provider,profileId:p.profileId,type:p.type,status:p.status,expiresAt:p.expiresAt})),cliError:status.cliError},nativeModelCount:native.length,nativeModels:native.map(m=>({key:m.key??m.id,name:m.name,available:m.available,contextWindow:m.contextWindow,missing:m.missing})),listError:listed.cliError}));`],180000);
