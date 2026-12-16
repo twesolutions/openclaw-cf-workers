@@ -75,3 +75,22 @@ test('native prune script deletes only stale full-*.tar.gz archives beyond the n
  const zero=JSON.parse(spawnSync(process.execPath,['--input-type=module','-e',patched,'0',String(30*60*1000),'apply'],{encoding:'utf8'}).stdout);
  assert.equal(zero.deleted.length,0,'a young archive is never deleted even with keep 0');
 });
+
+test('large R2 copy has its own 15-minute budget, not the 4-minute maintenance default',async()=>{
+ mock.timers.enable({apis:['setTimeout']});
+ try{
+  const {c}=setup(),exec=c.ctx.container.exec;
+  let signal,release;
+  const blocked=new Promise(resolve=>release=resolve);
+  c.ctx.container.exec=async(args,options)=>{
+   const p=await exec(args,options);
+   if(args[0]==='cat'){signal=options.signal;p.exitCode=blocked;}
+   return p;
+  };
+  const pending=c.checkpointArchive(false);
+  for(let i=0;i<10&&!signal;i++)await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(signal);mock.timers.tick(240001);assert.equal(signal.aborted,false);
+  mock.timers.tick(660000);assert.equal(signal.aborted,true);
+  release(1);await assert.rejects(pending,/checkpoint_stream_failed/);
+ }finally{mock.timers.reset();}
+});
