@@ -94,3 +94,10 @@ test('large R2 copy has its own 15-minute budget, not the 4-minute maintenance d
   release(1);await assert.rejects(pending,/checkpoint_stream_failed/);
  }finally{mock.timers.reset();}
 });
+
+test('Codex catalog check executes the script rather than starting node inspect',async()=>{
+ const {c,calls}=setup();await c.codexCatalog(false);
+ const argv=calls[0].args;
+ assert.deepEqual(argv.slice(0,3),['node','--input-type=module','-e']);
+ assert.equal(argv.at(-1),'catalog');
+});

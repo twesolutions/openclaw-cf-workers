@@ -174,6 +174,10 @@ export class SopsutilContainer extends Container<Env>{
    const selected=await resolveCodexClientVersion({config,env:process.env,agentDir:'/home/node/.openclaw/agents/sopsutil/agent'});
    const {execFile}=await import('node:child_process');
    const run=(await import('node:util')).promisify(execFile);
+   const version=async()=> (await run('codex',['--version'],{timeout:5000})).stdout.trim();
+   const binary=await version().catch(()=>null);
+   const bundled=await import('node:fs/promises').then(fs=>fs.access('/app/dist/extensions/codex/client-version-api.js').then(()=>true,()=>false));
+   const enabled=config.plugins?.entries?.codex?.enabled??null;
    let models=null;
    try{
     const params=JSON.stringify({agentId:'sopsutil',view:'all',refresh:true});
@@ -181,9 +185,9 @@ export class SopsutilContainer extends Container<Env>{
     const rows=JSON.parse(result.stdout).models;
     models=rows.filter(m=>m.provider==='openai'&&m.id.startsWith('gpt-6')).map(m=>m.id);
    }catch{}
-   console.log(JSON.stringify({explicit,installed,selected:selected??null,models}));
+   console.log(JSON.stringify({explicit,installed,binary,bundled,enabled,selected:selected??null,models}));
   `;
-  const p=await this.#nativeExec(['node','--input-type=module','-e',script,install?'install':'inspect'],240000);
+  const p=await this.#nativeExec(['node','--input-type=module','-e',script,install?'install':'catalog'],240000);
   const out=await p.output();if(out.exitCode!==0)throw Error('codex_catalog_check_failed');
   return JSON.parse(new TextDecoder().decode(out.stdout).trim().split('\n').pop()!);
  }
