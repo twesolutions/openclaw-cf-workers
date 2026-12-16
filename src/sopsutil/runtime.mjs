@@ -248,6 +248,14 @@ async function main(){
  delete config.agents.list;
  config.agents.entries.sopsutil={...(config.agents.entries.sopsutil??{}),name:'SopsUtil Cloudflare',workspace};
  config.plugins??={};config.plugins.entries??={};config.plugins.entries.msteams={...restoredTeams.entry,...(config.plugins.entries.msteams??{}),enabled:true};
+ // The 11.5 OpenAI catalog uses the bundled pin unless the Codex plugin is active.
+ // Only opt in when the verified PATH client was installed and policy permits it.
+ const plugins=config.plugins;
+ if(codexVersion&&plugins.enabled!==false&&!plugins.deny?.includes('codex')&&
+    (!plugins.allow?.length||plugins.allow.includes('codex'))&&
+    plugins.entries.codex?.enabled===undefined&&!plugins.entries.codex?.config?.appServer){
+  plugins.entries.codex={...plugins.entries.codex,enabled:true};
+ }
  config.channels??={};
  config.channels.msteams={...restoredTeams.channel,...(config.channels.msteams??{}),enabled:true,appId:'16d7d6d1-a6ec-4de8-a0b8-cd5e3d083682',tenantId:'ca9f5f30-4e27-43e6-a6dc-097d9877bd7a',authType:'federated',certificatePath:join(root,'certs','sopsutil-teams','bot.pem'),dmPolicy:'allowlist',allowFrom:TWE_MEMBER_OBJECT_IDS,groupPolicy:'disabled',configWrites:false,dangerouslyAllowNameMatching:false,historyLimit:0,dmHistoryLimit:10,graphMediaFallback:false,mediaAllowHosts:[],mediaAuthAllowHosts:[],typingIndicator:false,welcomeCard:false,groupWelcomeCard:false,feedbackEnabled:false,feedbackReflection:false,sso:{enabled:false},delegatedAuth:{enabled:false,scopes:[]},legacyWebhook:{port:3978},webhook:{path:'/api/messages'}};
  config.bindings=[...(config.bindings??[]).filter(b=>!(b?.match?.channel==='msteams')),{type:'route',agentId:'sopsutil',comment:'Route Teams personal messages to the existing SopsUtil agent',match:{channel:'msteams',accountId:'*'},session:{dmScope:'per-account-channel-peer'}}];

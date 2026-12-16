@@ -23,7 +23,7 @@ const initial={
  plugins:{entries:{msteams:{enabled:true,customPreserved:'plugin'},other:{enabled:false}}},
  agents:{defaults:{workspace:'/state/workspace-sopsutil'},entries:{sopsutil:{name:'Existing agent'}}},
 };
-function fixture({config=initial,doctorFailure=0,trusted=true,version='2026.11.5',integrity=teamsIntegrity,source:installSource='npm',runtimeVersion='2026.11.5',marker=false,dependenciesInstalled=true,routeChanged=false,receipt,validateFailure=false,fresh=false}={}){
+function fixture({config=initial,client=null,doctorFailure=0,trusted=true,version='2026.11.5',integrity=teamsIntegrity,source:installSource='npm',runtimeVersion='2026.11.5',marker=false,dependenciesInstalled=true,routeChanged=false,receipt,validateFailure=false,fresh=false}={}){
  const events=[];let doctors=0;
  const files=new Map([['/state/openclaw.json',JSON.stringify(config)],['/app/package.json',JSON.stringify({version:runtimeVersion})]]);
  if(fresh)files.delete('/state/openclaw.json');
@@ -37,7 +37,7 @@ function fixture({config=initial,doctorFailure=0,trusted=true,version='2026.11.5
   writeFile:async(path,value,options)=>{assert.equal(options.mode,0o600);events.push(['write',path]);files.set(path,value);},
   stat:async path=>{if(files.has(path)||path.endsWith('/sopsutil/.git'))return {};throw Object.assign(new Error('missing'),{code:'ENOENT'});},
   mkdir:async()=>{},rm:async path=>{events.push(['remove',path]);files.delete(path);},
-  watchGateway:()=>{},diagnostic:async stage=>events.push(['diagnostic',stage]),installGitHubCli:async()=>{},installCodex:async()=>null,codexVersion:null,restore:async()=>events.push(['restore']),
+  watchGateway:()=>{},diagnostic:async stage=>events.push(['diagnostic',stage]),installGitHubCli:async()=>{},installCodex:async()=>client,codexVersion:null,restore:async()=>events.push(['restore']),
   configureModels:async c=>{c.models={providers:{cloudflare:{models:[],apiKey:{source:'env'}}}};c.agents.defaults.model={primary:'cloudflare/openai/gpt-6.1-sol'};},
   request:async path=>{assert.equal(path,'/seed');return {status:200,json:async()=>({})};},
   createServer:()=>({listen:()=>events.push(['listen']),close:()=>{}}),
@@ -183,4 +183,24 @@ test('failed final validation or callback invariant never records a completed mi
  const reused=fixture({marker:true,receipt:completedReceipt,validateFailure:true});await assert.rejects(reused.api.main(),/config_invalid/);
  const changed=fixture({marker:true,receipt:completedReceipt,routeChanged:true});await assert.rejects(changed.api.main(),/teams_callback_route_changed/);
  for(const f of [invalid,reused,changed])assert.equal(f.events.some(e=>e[0]==='spawn'||e[0]==='listen'),false);
+});
+
+test('verified Codex client activates discovery without overriding plugin policy or login settings',async()=>{
+ for(const [client,policy,entry,expected] of [
+  ['0.178.0',{},undefined,{enabled:true}],
+  [null,{},undefined,undefined],
+  ['0.178.0',{allow:['msteams']},undefined,undefined],
+  ['0.178.0',{deny:['codex']},undefined,undefined],
+  ['0.178.0',{}, {enabled:false},{enabled:false}],
+  ['0.178.0',{}, {config:{appServer:{command:'custom'}}},{config:{appServer:{command:'custom'}}}],
+ ]){
+  const config=structuredClone(initial);
+  Object.assign(config.plugins,policy);
+  if(entry)config.plugins.entries.codex=entry;
+  const f=fixture({config,client,receipt:completedReceipt});await f.api.main();
+  const saved=JSON.parse(f.files.get('/state/openclaw.json'));
+  assert.deepEqual(saved.plugins.entries.codex,expected);
+  assert.deepEqual(saved.auth,initial.auth);
+  assert.equal(saved.agents.defaults.model.primary,'cloudflare/openai/gpt-6.1-sol');
+ }
 });
